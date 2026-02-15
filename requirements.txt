@@ -1,3 +1,5 @@
 pyTelegramBotAPI
 requests
 feedparser
+beautifulsoup4
+pytz

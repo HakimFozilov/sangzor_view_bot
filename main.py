@@ -5,96 +5,116 @@ import os
 import requests
 import feedparser
 import telebot
+import pytz
+from datetime import datetime
+from bs4 import BeautifulSoup
 from contextlib import suppress
 
-# 🔹 Sozlamalar (Koyeb Environment Variables orqali olinadi)
-# Agar Koyeb-da o'zgaruvchi topilmasa, bot ishlamay qolmasligi uchun bo'sh matn beriladi
+# 🔹 Sozlamalar
 TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 RSS_URL = "https://sangzor.uz/rss.xml"
-
-# Loggingni sozlash (xatolarni terminalda ko'rish uchun)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-
-# Botni tekshirib ishga tushirish
-if not TOKEN or not CHAT_ID:
-    logging.error("❌ XATO: BOT_TOKEN yoki CHAT_ID topilmadi! Koyeb sozlamalarini tekshiring.")
-    exit(1)
+TIMEZONE = pytz.timezone('Asia/Tashkent')
 
 bot = telebot.TeleBot(TOKEN)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(message)s")
+
+# Maqola nomlarini va sonini saqlash uchun
+daily_stats = {}
+report_sent = False # Bir kunda bir marta hisobot yuborish uchun
 
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/121.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) Chrome/121.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 11; Pixel 5) Chrome/121.0.0.0 Mobile Safari/537.36"
 ]
 
-def get_articles():
+def get_article_title(url):
     try:
-        feed = feedparser.parse(RSS_URL)
-        links = [entry.link for entry in feed.entries]
-        if links:
-            return links
-        logging.warning("⚠️ RSS-dan maqolalar topilmadi.")
-        return []
-    except Exception as e:
-        logging.error(f"❌ RSS xatosi: {e}")
+        r = requests.get(url, timeout=10)
+        soup = BeautifulSoup(r.text, 'html.parser')
+        title = soup.find('h1') or soup.find('title')
+        return title.text.strip()[:60] if title else url
+    except:
+        return url
+
+def get_proxies():
+    try:
+        res = requests.get("https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000", timeout=10)
+        return res.text.splitlines() if res.status_code == 200 else []
+    except:
         return []
 
-def visit(url):
-    headers = {
-        "User-Agent": random.choice(USER_AGENTS),
-        "Referer": "https://yandex.uz/",
-        "Accept-Encoding": "gzip, deflate",
-        "Connection": "keep-alive"
-    }
+def visit(url, proxies):
+    proxy = random.choice(proxies) if proxies else None
+    proxy_dict = {"http": f"http://{proxy}", "https": f"http://{proxy}"} if proxy else None
+    headers = {"User-Agent": random.choice(USER_AGENTS), "Referer": "https://yandex.uz/"}
     try:
-        # stream=True butun sahifani RAM-ga yuklamaslik uchun kerak
-        with requests.get(url, headers=headers, timeout=15, stream=True) as r:
-            logging.info(f"✅ Tashrif: {url} | Status: {r.status_code}")
-            return r.status_code == 200
-    except Exception as e:
-        logging.error(f"❌ Tashrifda xatolik: {url} -> {e}")
+        with requests.get(url, headers=headers, proxies=proxy_dict, timeout=15, stream=True) as r:
+            if r.status_code == 200:
+                time.sleep(random.randint(15, 35))
+                return True
+    except:
         return False
+    return False
+
+def send_daily_report():
+    global daily_stats
+    if not daily_stats:
+        bot.send_message(CHAT_ID, "📊 Bugun hech qanday tashrif amalga oshirilmadi.")
+        return
+
+    msg = "📝 **Kunlik Tashriflar Hisoboti**\n\n"
+    # Eng ko'p o'qilgan 10 ta maqola
+    sorted_stats = sorted(daily_stats.items(), key=lambda x: x[1], reverse=True)[:10]
+    
+    total = sum(daily_stats.values())
+    for title, count in sorted_stats:
+        msg += f"✅ {title}: **{count}**\n"
+    
+    msg += f"\n📈 **Jami tashriflar:** {total}"
+    
+    with suppress(Exception):
+        bot.send_message(CHAT_ID, msg, parse_mode="Markdown")
+    
+    daily_stats.clear() # Yangi kun uchun tozalash
 
 if __name__ == "__main__":
-    # Bot ishga tushganini bildirish
     with suppress(Exception):
-        bot.send_message(CHAT_ID, "🚀 Bot Koyeb platformasida muvaffaqiyatli ishga tushdi!")
+        bot.send_message(CHAT_ID, "🤖 Bot faollashtirildi!\n🕒 Ish vaqti: 06:00 - 23:59\n📊 Hisobot: 23:00 da")
 
-    counter = 0
     while True:
         try:
-            links = get_articles()
-            if not links:
-                logging.info("♻️ Maqolalar yo'q, 5 daqiqa kutilmoqda...")
-                time.sleep(300)
-                continue
-                
-            # Bir siklda 5 tadan 15 tagacha tasodifiy maqolani ochish
-            batch_size = random.randint(5, 15)
-            logging.info(f"📦 Yangi sikl boshlandi. {batch_size} ta maqola ochiladi.")
+            now = datetime.now(TIMEZONE)
+            
+            # 1. Hisobot yuborish (23:00 va 23:10 oralig'ida)
+            if now.hour == 23 and 0 <= now.minute <= 10 and not report_sent:
+                send_daily_report()
+                report_sent = True
+            
+            # 2. report_sent bayrog'ini yarim tunda tiklash
+            if now.hour == 0:
+                report_sent = False
 
-            for _ in range(batch_size):
-                link = random.choice(links)
-                if visit(link):
-                    counter += 1
+            # 3. Ish vaqti tekshiruvi (06:00 - 23:59)
+            if 6 <= now.hour < 24:
+                proxy_list = get_proxies()
+                feed = feedparser.parse(RSS_URL)
+                articles = [entry.link for entry in feed.entries]
+
+                if articles:
+                    batch = random.sample(articles, min(len(articles), random.randint(2, 5)))
+                    for link in batch:
+                        if visit(link, proxy_list):
+                            title = get_article_title(link)
+                            daily_stats[title] = daily_stats.get(title, 0) + 1
+                        time.sleep(random.randint(40, 100))
                 
-                # Sayt adminlari shubhalanmasligi uchun tanaffus
-                time.sleep(random.randint(15, 45))
-            
-            # Har 100 ta ko'rishdan keyin hisobot yuborish
-            if counter >= 100:
-                with suppress(Exception):
-                    bot.send_message(CHAT_ID, f"📊 Hisobot: {counter} ta sahifa muvaffaqiyatli ochildi.")
-                counter = 0
-            
-            # Keyingi katta siklgacha uzoqroq dam olish (10-20 daqiqa)
-            wait_time = random.randint(600, 1200)
-            logging.info(f"😴 Sikl tugadi. {wait_time//60} daqiqa dam olinadi.")
-            time.sleep(wait_time)
+                time.sleep(random.randint(600, 1200)) # Navbatdagi siklgacha tanaffus
+            else:
+                logging.info("🌙 Tun rejimi. Bot dam olmoqda...")
+                time.sleep(1800)
 
         except Exception as e:
-            logging.error(f"🆘 Global xatolik: {e}")
+            logging.error(f"Xatolik: {e}")
             time.sleep(60)
